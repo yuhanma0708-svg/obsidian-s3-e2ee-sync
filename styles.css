@@ -1,0 +1,23 @@
+.s3-e2ee-ribbon.is-syncing svg {
+  animation: s3-e2ee-spin 1.15s linear infinite;
+}
+@keyframes s3-e2ee-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .s3-e2ee-ribbon.is-syncing svg { animation: none; color: var(--text-accent); }
+}
+.s3-e2ee-key {
+  width: 100%;
+  min-height: 6em;
+  resize: vertical;
+  font-family: var(--font-monospace);
+  overflow-wrap: anywhere;
+}
+.s3-e2ee-qr {
+  display: block;
+  width: min(100%, 24rem);
+  height: auto;
+  margin: 1rem auto;
+  background: white;
+}
