@@ -1,7 +1,7 @@
 {
   "id": "s3-e2ee-sync",
   "name": "S3 E2EE Sync",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "minAppVersion": "1.8.7",
   "description": "Sync notes, attachments, plugins and themes with an end-to-end encrypted S3 bucket.",
   "author": "S3 E2EE Sync contributors",

@@ -50,8 +50,14 @@ class Control {
   inputEl = new Element();
   label = '';
   disabled = false;
+  checked = false;
   click?: () => void;
-  setValue(value: string) { this.inputEl.value = value; return this; }
+  change?: (value: unknown) => void;
+  setValue(value: string | boolean) {
+    if (typeof value === 'boolean') this.checked = value;
+    else this.inputEl.value = value;
+    return this;
+  }
   getValue() { return this.inputEl.value; }
   setButtonText(label: string) { this.label = label; return this; }
   setPlaceholder() { return this; }
@@ -60,7 +66,7 @@ class Control {
   setWarning() { return this; }
   setDisabled(disabled: boolean) { this.disabled = disabled; return this; }
   addOption() { return this; }
-  onChange() { return this; }
+  onChange(callback: (value: unknown) => void) { this.change = callback; return this; }
   onClick(callback: () => void) { this.click = callback; return this; }
 }
 export class Setting {

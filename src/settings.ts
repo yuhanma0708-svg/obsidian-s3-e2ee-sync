@@ -11,7 +11,8 @@ export function defaultSettings(mobile: boolean): PluginSettings {
     endpoint: 'https://s3.amazonaws.com', region: 'us-east-1', bucket: '',
     accessKeyId: '', secretAccessKey: '', forcePathStyle: false, encryptionKey: '',
     syncMode: mobile ? 'pull-only' : 'bidirectional', skipDesktopOnlyPlugins: true,
-    startupAutoSync: false, autoSync: 'off', intervalMinutes: 5, debounceSeconds: 10,
+    startupAutoSync: false, autoSyncOnChange: false, autoSyncInterval: false, notifyOnAutoSync: true,
+    intervalMinutes: 5, debounceSeconds: 10,
     concurrency: mobile ? 4 : 6, maxFileSizeMB: mobile ? 100 : 0, customIgnorePaths: '',
   };
 }
@@ -262,12 +263,8 @@ export class SettingsTab extends PluginSettingTab {
       .onChange(v => this.persist({ syncMode: v === 'pull-only' ? v : 'bidirectional' })));
     row('在移动端跳过桌面专用插件').addToggle(t => t.setValue(s.skipDesktopOnlyPlugins)
       .onChange(v => this.persist({ skipDesktopOnlyPlugins: v })));
-    row('启动时自动同步').addToggle(t => t.setValue(s.startupAutoSync).onChange(v => this.persist({ startupAutoSync: v })));
-    row('自动同步').addDropdown(d => d.addOption('off', '关闭').addOption('debounced', '本地更改后同步')
-      .addOption('interval', '定时同步').setValue(s.autoSync).onChange(v => {
-        this.persist({ autoSync: v as PluginSettings['autoSync'] });
-        this.display();
-      }));
+    row('启动时自动同步', '打开 Obsidian 并加载完仓库后自动同步一次。')
+      .addToggle(t => t.setValue(s.startupAutoSync).onChange(v => this.persist({ startupAutoSync: v })));
     const numberField = (label: string, key: 'intervalMinutes' | 'debounceSeconds' | 'concurrency', max: number) =>
       row(label).addText(t => {
         t.setValue(String(s[key]));
@@ -280,8 +277,20 @@ export class SettingsTab extends PluginSettingTab {
           else { t.setValue(String(this.sync.settings[key])); new Notice('请输入 1 至 ' + max + ' 之间的整数'); }
         });
       });
-    if (s.autoSync === 'debounced') numberField('停止编辑后等待（秒）', 'debounceSeconds', 600);
-    if (s.autoSync === 'interval') numberField('同步间隔（分钟）', 'intervalMinutes', 1440);
+    row('本地更改后自动同步', '监听笔记与附件变动，停止编辑后自动同步；可与定时自动同步同时开启。')
+      .addToggle(t => t.setValue(s.autoSyncOnChange).onChange(v => {
+        this.persist({ autoSyncOnChange: v });
+        this.display();
+      }));
+    if (s.autoSyncOnChange) numberField('停止编辑后等待（秒）', 'debounceSeconds', 600);
+    row('定时自动同步', '按固定周期后台同步，及时拉取其他设备的更改；可与本地更改后自动同步同时开启。')
+      .addToggle(t => t.setValue(s.autoSyncInterval).onChange(v => {
+        this.persist({ autoSyncInterval: v });
+        this.display();
+      }));
+    if (s.autoSyncInterval) numberField('同步间隔（分钟）', 'intervalMinutes', 1440);
+    row('自动同步有变更时弹出通知', '仅在自动同步实际发生上传、下载、删除或冲突时提示，无变更时保持静默。')
+      .addToggle(t => t.setValue(s.notifyOnAutoSync).onChange(v => this.persist({ notifyOnAutoSync: v })));
     numberField('并行传输数量（1–16）', 'concurrency', 16);
     row('单文件大小上限（MB）', '超过上限的本地和远端文件将跳过。设为 0 可取消限制。').addText(t => {
       t.setValue(String(s.maxFileSizeMB));

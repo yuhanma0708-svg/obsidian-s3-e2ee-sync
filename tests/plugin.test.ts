@@ -25,7 +25,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   sync.mockResolvedValue(result);
   cleanup.mockResolvedValue(result);
-  vi.stubGlobal('window', { setInterval: vi.fn(() => 11), clearInterval: vi.fn(), clearTimeout: vi.fn() });
+  vi.stubGlobal('window', {
+    setInterval: vi.fn(() => 11), clearInterval: vi.fn(),
+    setTimeout: vi.fn(() => 22), clearTimeout: vi.fn(),
+  });
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -210,6 +213,21 @@ describe('Obsidian settings controls', () => {
       expect(row('存储桶 · Bucket').controls[0].inputEl.value).toBe('edited-while-syncing');
     }
   });
+
+  it('allows enabling debounced local sync and interval sync together in settings', () => {
+    const plugin = showSettings();
+    expect(settings.some(s => s.name === '停止编辑后等待（秒）')).toBe(false);
+    expect(settings.some(s => s.name === '同步间隔（分钟）')).toBe(false);
+    row('本地更改后自动同步').controls[0].change!(true);
+    expect(plugin.updateSettings).toHaveBeenCalledWith({ autoSyncOnChange: true });
+    expect(settings.some(s => s.name === '停止编辑后等待（秒）')).toBe(true);
+    row('定时自动同步').controls[0].change!(true);
+    expect(plugin.updateSettings).toHaveBeenCalledWith({ autoSyncInterval: true });
+    expect(settings.filter(s => s.name === '停止编辑后等待（秒）').length).toBeGreaterThanOrEqual(2);
+    expect(settings.some(s => s.name === '同步间隔（分钟）')).toBe(true);
+    row('自动同步有变更时弹出通知').controls[0].change!(false);
+    expect(plugin.updateSettings).toHaveBeenCalledWith({ notifyOnAutoSync: false });
+  });
 });
 
 async function loadPlugin(dir?: string, configDir = 'custom-config') {
@@ -281,7 +299,7 @@ describe('Obsidian plugin lifecycle', () => {
 
   it('registers the timer, sets the abort signal and clears the key cache on unload', async () => {
     const { plugin } = await loadPlugin();
-    await plugin.updateSettings({ autoSync: 'interval' });
+    await plugin.updateSettings({ autoSyncInterval: true });
     expect(intervalRegistered).toHaveBeenCalledWith(11);
     let finish!: (result: SyncResult) => void;
     sync.mockImplementationOnce(() => new Promise<SyncResult>(resolve => { finish = resolve; }));
@@ -295,6 +313,91 @@ describe('Obsidian plugin lifecycle', () => {
     expect(window.clearInterval).toHaveBeenCalledWith(11);
     finish(result);
     await running;
+    expect(notices).toEqual([]);
+  });
+
+  it('supports debounced and interval auto-sync simultaneously and clears stale debounce when sync starts', async () => {
+    const listeners = new Map<string, (...args: unknown[]) => void>();
+    const folders = new Set(['']);
+    const adapter = {
+      exists: vi.fn(async (path: string) => folders.has(path)),
+      mkdir: vi.fn(async (path: string) => { folders.add(path); }),
+      writeBinary: vi.fn(async () => {}),
+      remove: vi.fn(),
+    };
+    const app = {
+      vault: { configDir: '.obsidian', adapter, on: vi.fn((name: string, cb: (...args: unknown[]) => void) => { listeners.set(name, cb); }) },
+      workspace: { onLayoutReady: (callback: () => void) => callback() },
+    };
+    let scheduledInterval: (() => void) | undefined;
+    let scheduledDebounce: (() => void) | undefined;
+    const clearTimeoutMock = vi.fn();
+    vi.stubGlobal('window', {
+      setInterval: vi.fn((cb: () => void) => { scheduledInterval = cb; return 11; }),
+      clearInterval: vi.fn(),
+      setTimeout: vi.fn((cb: () => void) => { scheduledDebounce = cb; return 22; }),
+      clearTimeout: clearTimeoutMock,
+    });
+    const plugin = new S3SyncPlugin(app as unknown as App, { id: 'self' } as PluginManifest);
+    await plugin.onload();
+    await plugin.updateSettings({ ...config, autoSyncOnChange: true, autoSyncInterval: true, debounceSeconds: 5, intervalMinutes: 2 });
+    expect(intervalRegistered).toHaveBeenCalledWith(11);
+    listeners.get('modify')!({ path: 'note.md' });
+    expect(scheduledDebounce).toBeTypeOf('function');
+    // Updating interval settings keeps the pending debounce timer intact.
+    clearTimeoutMock.mockClear();
+    await plugin.updateSettings({ intervalMinutes: 3 });
+    expect(clearTimeoutMock).not.toHaveBeenCalled();
+    // Firing the interval sync runs sync and clears the now-redundant pending debounce.
+    scheduledInterval!();
+    await vi.waitFor(() => expect(sync).toHaveBeenCalledTimes(1));
+    expect(clearTimeoutMock).toHaveBeenCalledWith(22);
+    // Wait for the first sync's finally() hook to release the active lock.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // Subsequent local change schedules and runs a debounced sync independently.
+    listeners.get('modify')!({ path: 'note.md' });
+    scheduledDebounce!();
+    await vi.waitFor(() => expect(sync).toHaveBeenCalledTimes(2));
+  });
+
+  it.each([
+    ['debounced', true, false],
+    ['interval', false, true],
+  ] as const)('migrates legacy autoSync=%s from saved data.json', async (legacy, expectOnChange, expectInterval) => {
+    const { autoSyncOnChange: _a, autoSyncInterval: _b, notifyOnAutoSync: _c, ...legacyBase } = config;
+    const saved = new TextEncoder().encode(JSON.stringify({ ...legacyBase, autoSync: legacy })).buffer;
+    const adapter = {
+      exists: vi.fn(async (path: string) => path.endsWith('/data.json')),
+      readBinary: vi.fn(async () => saved),
+      mkdir: vi.fn(), writeBinary: vi.fn(), remove: vi.fn(),
+    };
+    const app = { vault: { configDir: '.obsidian', adapter, on: vi.fn() },
+      workspace: { onLayoutReady: (callback: () => void) => callback() } };
+    const plugin = new S3SyncPlugin(app as unknown as App, { id: 'self' } as PluginManifest);
+    await plugin.onload();
+    expect(plugin.settings.autoSyncOnChange).toBe(expectOnChange);
+    expect(plugin.settings.autoSyncInterval).toBe(expectInterval);
+    expect(plugin.settings.notifyOnAutoSync).toBe(true);
+  });
+
+  it('notifies on auto-sync only when changes occur and notifyOnAutoSync is enabled', async () => {
+    const { plugin } = await loadPlugin();
+    sync.mockResolvedValueOnce({ ...result, status: 'up-to-date' });
+    await plugin.syncNow(false, false);
+    expect(notices).toEqual([]);
+
+    sync.mockResolvedValueOnce({ ...result, status: 'synced', uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0 });
+    await plugin.syncNow(false, false);
+    expect(notices).toEqual([]);
+
+    sync.mockResolvedValueOnce({ ...result, status: 'synced', uploaded: 1, downloaded: 2, deleted: 0, conflicts: 0 });
+    await plugin.syncNow(false, false);
+    expect(notices).toEqual(['S3 自动同步 · 上传 1，下载 2，删除 0']);
+
+    notices.length = 0;
+    await plugin.updateSettings({ notifyOnAutoSync: false });
+    sync.mockResolvedValueOnce({ ...result, status: 'synced', uploaded: 1, downloaded: 0, deleted: 0, conflicts: 0 });
+    await plugin.syncNow(false, false);
     expect(notices).toEqual([]);
   });
 

@@ -12,7 +12,8 @@ const CACHE = ".obsidian/plugins/self/local-manifest.json";
 const defaults: PluginSettings = {
   endpoint: "https://store.invalid", region: "us-east-1", bucket: "test", forcePathStyle: true,
   accessKeyId: "id", secretAccessKey: "secret", encryptionKey: toBase64(new Uint8Array(32).fill(7)),
-  syncMode: "bidirectional", skipDesktopOnlyPlugins: true, startupAutoSync: false, autoSync: "off",
+  syncMode: "bidirectional", skipDesktopOnlyPlugins: true, startupAutoSync: false,
+  autoSyncOnChange: false, autoSyncInterval: false, notifyOnAutoSync: true,
   intervalMinutes: 15, debounceSeconds: 5, concurrency: 4, maxFileSizeMB: 0, customIgnorePaths: "",
 };
 const key = fromBase64(defaults.encryptionKey);

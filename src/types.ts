@@ -12,7 +12,9 @@ export interface PluginSettings extends S3Config {
   syncMode: 'bidirectional' | 'pull-only';
   skipDesktopOnlyPlugins: boolean;
   startupAutoSync: boolean;
-  autoSync: 'off' | 'debounced' | 'interval';
+  autoSyncOnChange: boolean;
+  autoSyncInterval: boolean;
+  notifyOnAutoSync: boolean;
   intervalMinutes: number;
   debounceSeconds: number;
   concurrency: number;

@@ -72,6 +72,7 @@ export default class S3SyncPlugin extends Plugin {
     this.unloaded = true;
     window.clearInterval(this.interval);
     window.clearTimeout(this.debounce);
+    this.interval = this.debounce = undefined;
     clearCryptoKeyCache();
   }
 
@@ -100,7 +101,8 @@ export default class S3SyncPlugin extends Plugin {
           .map(([k]) => [k, data[k]]));
         const settings: PluginSettings = { ...defaults, ...clean };
         if (!['bidirectional', 'pull-only'].includes(settings.syncMode)) settings.syncMode = defaults.syncMode;
-        if (!['off', 'debounced', 'interval'].includes(settings.autoSync)) settings.autoSync = 'off';
+        if (typeof data.autoSyncOnChange !== 'boolean' && data.autoSync === 'debounced') settings.autoSyncOnChange = true;
+        if (typeof data.autoSyncInterval !== 'boolean' && data.autoSync === 'interval') settings.autoSyncInterval = true;
         for (const [key, max] of [['concurrency', 16], ['intervalMinutes', 1440], ['debounceSeconds', 600]] as const) {
           if (!Number.isInteger(settings[key]) || settings[key] < 1 || settings[key] > max) settings[key] = defaults[key];
         }
@@ -134,7 +136,9 @@ export default class S3SyncPlugin extends Plugin {
     });
     this.saves = save;
     if ('customIgnorePaths' in patch) this.setIgnoreMatcher();
-    if ('autoSync' in patch || 'intervalMinutes' in patch || 'debounceSeconds' in patch) this.configureTimers();
+    if ('autoSyncOnChange' in patch || 'autoSyncInterval' in patch || 'intervalMinutes' in patch || 'debounceSeconds' in patch) {
+      this.configureTimers(patch);
+    }
     try {
       await save;
     } catch (error) {
@@ -157,22 +161,31 @@ export default class S3SyncPlugin extends Plugin {
   }
 
   private changed(path: string, folder: boolean): void {
-    if (this.settings.autoSync !== 'debounced' || this.unloaded || !this.configured()) return;
+    if (!this.settings.autoSyncOnChange || this.unloaded || !this.configured()) return;
     if (this.ignored(path, folder)) return;
     window.clearTimeout(this.debounce);
     this.debounce = window.setTimeout(() => {
+      this.debounce = undefined;
       if (this.active) this.changed(path, folder);
       else this.report(this.syncNow(false, false));
     }, 1000 * this.settings.debounceSeconds);
   }
 
-  private configureTimers(): void {
-    window.clearInterval(this.interval);
-    window.clearTimeout(this.debounce);
-    if (this.ready && !this.unloaded && this.settings.autoSync === 'interval') {
-      this.interval = this.registerInterval(window.setInterval(() => {
-        if (this.configured() && !this.active) this.report(this.syncNow(false, false));
-      }, 60_000 * this.settings.intervalMinutes));
+  private configureTimers(patch?: Partial<PluginSettings>): void {
+    const resetInterval = !patch || 'autoSyncInterval' in patch || 'intervalMinutes' in patch;
+    const resetDebounce = !patch || 'autoSyncOnChange' in patch || 'debounceSeconds' in patch;
+    if (resetInterval) {
+      window.clearInterval(this.interval);
+      this.interval = undefined;
+      if (this.ready && !this.unloaded && this.settings.autoSyncInterval) {
+        this.interval = this.registerInterval(window.setInterval(() => {
+          if (this.configured() && !this.active) this.report(this.syncNow(false, false));
+        }, 60_000 * this.settings.intervalMinutes));
+      }
+    }
+    if (resetDebounce) {
+      window.clearTimeout(this.debounce);
+      this.debounce = undefined;
     }
   }
 
@@ -222,6 +235,10 @@ export default class S3SyncPlugin extends Plugin {
     const settings = { ...this.settings };
     const cleanup = kind === 'cleanup';
     if (cleanup && settings.syncMode === 'pull-only') throw new Error('仅拉取模式下无法清理远端历史对象。');
+    if (!cleanup) {
+      window.clearTimeout(this.debounce);
+      this.debounce = undefined;
+    }
     const engine = new SyncEngine({ settings, adapter: this.app.vault.adapter, client: this.client(settings),
       configDir: this.configDir, pluginDir: this.pluginDir, selfPluginId: this.manifest.id, isMobile: Platform.isMobile,
       isAborted: () => this.unloaded, gcGraceMs: cleanup ? 0 : undefined });
@@ -229,13 +246,16 @@ export default class S3SyncPlugin extends Plugin {
     this.status?.setText(cleanup ? 'S3 · 正在清理历史对象' : 'S3 · 正在同步');
     const run = (cleanup ? engine.cleanup() : engine.sync({ forceRehash })).then(result => {
       if (this.unloaded) return;
-      const message = cleanup ? '远端历史对象清理完成' : result.status === 'up-to-date' ? '已是最新' :
+      const changed = !cleanup && (result.uploaded > 0 || result.downloaded > 0 || result.deleted > 0 || result.conflicts > 0);
+      const message = cleanup ? '远端历史对象清理完成' : !changed ? '已是最新' :
         '上传 ' + result.uploaded + '，下载 ' + result.downloaded + '，删除 ' + result.deleted +
         (result.conflicts ? '，保留冲突副本 ' + result.conflicts : '');
       this.status?.setText('S3 · ' + message);
       const skipped = skippedSummary(result);
-      if (skipped) new Notice((notify ? message + '\n' : '') + '已跳过：' + skipped, 10000);
-      else if (notify) new Notice(message);
+      const autoNotice = !notify && changed && settings.notifyOnAutoSync;
+      const summary = autoNotice ? 'S3 自动同步 · ' + message : message;
+      if (skipped) new Notice((notify || autoNotice ? summary + '\n' : '') + '已跳过：' + skipped, 10000);
+      else if (notify || autoNotice) new Notice(summary);
       if (result.needsReload) new Notice('插件或主题文件已更新，请重新加载 Obsidian 以应用更改。', 10000);
     }).catch(error => {
       if (!this.unloaded) this.status?.setText('S3 · 同步失败');
