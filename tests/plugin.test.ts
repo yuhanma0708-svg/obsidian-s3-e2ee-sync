@@ -4,8 +4,9 @@ import S3SyncPlugin from '../src/main';
 import { defaultSettings, SettingsTab } from '../src/settings';
 import * as crypto from '../src/crypto/aes';
 import { encodeSyncKey } from '../src/sync/syncKey';
-import type { SyncResult } from '../src/types';
-import { commands, intervalRegistered, notices, settings } from './fixtures/obsidian';
+import type { PluginSettings, SyncResult } from '../src/types';
+import { parentPath } from '../src/utils/path';
+import { commands, intervalRegistered, notices, requestUrl, settings } from './fixtures/obsidian';
 
 vi.mock('obsidian', async () => import('./fixtures/obsidian'));
 const { sync, cleanup, engine } = vi.hoisted(() => ({ sync: vi.fn(), cleanup: vi.fn(), engine: vi.fn() }));
@@ -29,9 +30,11 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 function showSettings(encryptionKey = key) {
+  const current = { ...config, encryptionKey };
   const plugin = {
-    settings: { ...config, encryptionKey }, manifest: { id: 'self' },
-    updateSettings: vi.fn(async () => {}), testConnection: vi.fn(async () => {}), syncNow: vi.fn(async () => {}),
+    settings: current, manifest: { id: 'self' },
+    updateSettings: vi.fn(async (patch: Partial<PluginSettings>) => { Object.assign(current, patch); }),
+    testConnection: vi.fn(async () => {}), exportKey: vi.fn(async () => {}), syncNow: vi.fn(async () => {}),
     report: vi.fn((_task: Promise<unknown>) => {}),
   };
   const app = { vault: { configDir: '.obsidian' } } as App;
@@ -39,11 +42,12 @@ function showSettings(encryptionKey = key) {
   return plugin;
 }
 
-const row = (name: string) => settings.find(s => s.name === name)!;
+const row = (name: string) => settings.filter(s => s.name === name).at(-1)!;
 const click = (name: string) => {
   const button = settings.flatMap(s => s.controls).reverse().find(c => c.label === name);
   expect(button?.click).toBeTypeOf('function');
   button!.click!();
+  return button!;
 };
 
 describe('Obsidian settings controls', () => {
@@ -84,12 +88,109 @@ describe('Obsidian settings controls', () => {
     expect(plugin.updateSettings).not.toHaveBeenCalled();
   });
 
+  it('paints the busy label and saves live endpoint and bucket edits before deriving the key', async () => {
+    const plugin = showSettings('');
+    const derive = vi.spyOn(crypto, 'deriveKey').mockResolvedValue(new Uint8Array(32).fill(42));
+    let finishSave!: () => void;
+    plugin.updateSettings.mockImplementationOnce(async patch => {
+      Object.assign(plugin.settings, patch);
+      await new Promise<void>(resolve => { finishSave = resolve; });
+    });
+    row('服务地址 · Endpoint').controls[0].inputEl.value = ' https://storage.example/prefix/ ';
+    row('存储桶 · Bucket').controls[0].inputEl.value = ' new-bucket ';
+    row('通过口令派生密钥').controls[0].inputEl.value = 'long passphrase';
+    const button = click('派生密钥');
+    const task = plugin.report.mock.calls.at(-1)![0];
+    expect(button).toMatchObject({ label: '派生中…', disabled: true });
+    await Promise.resolve();
+    expect(plugin.updateSettings).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(plugin.updateSettings).toHaveBeenCalledWith({
+      endpoint: 'https://storage.example/prefix/', bucket: 'new-bucket',
+    }));
+    expect(derive).not.toHaveBeenCalled();
+    finishSave();
+    await task;
+    expect(derive).toHaveBeenCalledWith('long passphrase',
+      new TextEncoder().encode('s3-e2ee-sync/pbkdf2/v1\0https://storage.example/prefix\0new-bucket'));
+    expect(button).toMatchObject({ label: '派生密钥', disabled: false });
+  });
+
+  it.each([
+    ['测试 S3 连接', '测试中…', 'testConnection'],
+    ['生成同步密钥', '生成中…', 'exportKey'],
+  ] as const)('saves all five live S3 fields before %s', async (label, busyLabel, action) => {
+    const plugin = showSettings('');
+    const patch = { endpoint: 'https://storage.example', region: 'auto', bucket: 'new-bucket',
+      accessKeyId: 'new-id', secretAccessKey: ' secret with spaces ' };
+    row('服务地址 · Endpoint').controls[0].inputEl.value = patch.endpoint;
+    row('区域 · Region').controls[0].inputEl.value = patch.region;
+    row('存储桶 · Bucket').controls[0].inputEl.value = patch.bucket;
+    row('访问密钥 ID · Access Key ID').controls[0].inputEl.value = patch.accessKeyId;
+    row('秘密访问密钥 · Secret Access Key').controls[0].inputEl.value = patch.secretAccessKey;
+    plugin[action].mockImplementationOnce(async () => { expect(plugin.settings).toMatchObject(patch); });
+    const button = click(label);
+    expect(button).toMatchObject({ label: busyLabel, disabled: true });
+    await plugin.report.mock.calls.at(-1)![0];
+    expect(plugin.updateSettings).toHaveBeenCalledExactlyOnceWith(patch);
+    expect(plugin[action]).toHaveBeenCalledOnce();
+    expect(button).toMatchObject({ label, disabled: false });
+  });
+
+  it('awaits a pending change save even when settings already match, restoring the button if saving fails', async () => {
+    const plugin = showSettings('');
+    let failSave!: (reason: Error) => void;
+    plugin.updateSettings.mockImplementationOnce(async patch => {
+      Object.assign(plugin.settings, patch);
+      await new Promise<void>((_, reject) => { failSave = reject; });
+    });
+    const bucket = row('存储桶 · Bucket').controls[0].inputEl;
+    bucket.value = 'new-bucket';
+    bucket.dispatchEvent(new Event('change'));
+    const change = expect(plugin.report.mock.calls.at(-1)![0]).rejects.toThrow('save failed');
+    const button = click('测试 S3 连接');
+    const action = expect(plugin.report.mock.calls.at(-1)![0]).rejects.toThrow('save failed');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(button).toMatchObject({ label: '测试中…', disabled: true });
+    expect(plugin.updateSettings).toHaveBeenCalledOnce();
+    expect(plugin.testConnection).not.toHaveBeenCalled();
+    failSave(new Error('save failed'));
+    await Promise.all([change, action]);
+    expect(button).toMatchObject({ label: '测试 S3 连接', disabled: false });
+    expect(plugin.testConnection).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['s3.example', 'bucket', /请输入有效的 S3 服务地址/],
+    ['https://', 'bucket', /请输入有效的 S3 服务地址/],
+    ['https://s3.example', '', /请先填写存储桶名称（Bucket）/],
+    ['https://s3.example', 'bucket', /Web Crypto/],
+  ] as const)('reports invalid derivation inputs in Chinese (%s, %s)', async (endpoint, bucket, message) => {
+    const plugin = showSettings('');
+    vi.stubGlobal('crypto', {});
+    row('服务地址 · Endpoint').controls[0].inputEl.value = endpoint;
+    row('存储桶 · Bucket').controls[0].inputEl.value = bucket;
+    row('通过口令派生密钥').controls[0].inputEl.value = 'long passphrase';
+    const button = click('派生密钥');
+    await expect(plugin.report.mock.calls.at(-1)![0]).rejects.toThrow(message);
+    expect(button).toMatchObject({ label: '派生密钥', disabled: false });
+    expect(plugin.settings.encryptionKey).toBe('');
+  });
+
   it.each(['cancel', 'confirm', 'unchanged'] as const)('imports keys with the expected replacement choice (%s)', async choice => {
     const plugin = showSettings();
     const encryptionKey = choice === 'unchanged' ? key : crypto.toBase64(new Uint8Array(32).fill(42));
     const incoming = { ...config, bucket: 'other', encryptionKey };
     row('导入同步密钥').controls[0].inputEl.value = await encodeSyncKey(incoming, false);
-    click('导入同步密钥');
+    const button = click('导入同步密钥');
+    expect(button).toMatchObject({ label: '导入中…', disabled: true });
+    plugin.syncNow.mockImplementationOnce(async () => {
+      const visibleButton = row('导入同步密钥').controls.at(-1);
+      expect(visibleButton).not.toBe(button);
+      expect(visibleButton).toMatchObject({ label: '导入中…', disabled: true });
+      const input = row('存储桶 · Bucket').controls[0].inputEl;
+      expect(input.value).toBe(incoming.bucket);
+      input.value = 'edited-while-syncing';
+    });
     const task = plugin.report.mock.calls.at(-1)![0];
     if (choice !== 'unchanged') {
       await vi.waitFor(() => expect(settings.some(s => s.controls.some(c => c.label === '替换密钥'))).toBe(true));
@@ -97,6 +198,7 @@ describe('Obsidian settings controls', () => {
       click(choice === 'confirm' ? '替换密钥' : '取消');
     }
     await task;
+    expect(button).toMatchObject({ label: '导入同步密钥', disabled: false });
     if (choice === 'cancel') {
       expect(plugin.updateSettings).not.toHaveBeenCalled();
       expect(plugin.testConnection).not.toHaveBeenCalled();
@@ -104,13 +206,26 @@ describe('Obsidian settings controls', () => {
     } else {
       expect(plugin.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ bucket: 'other', encryptionKey }));
       expect(plugin.syncNow).toHaveBeenCalledWith(true);
+      expect(row('导入同步密钥').controls.at(-1)).toMatchObject({ label: '导入同步密钥', disabled: false });
+      expect(row('存储桶 · Bucket').controls[0].inputEl.value).toBe('edited-while-syncing');
     }
   });
 });
 
-async function loadPlugin(dir?: string) {
-  const adapter = { exists: vi.fn(async () => false), writeBinary: vi.fn(), remove: vi.fn() };
-  const app = { vault: { configDir: 'custom-config', adapter, on: vi.fn() },
+async function loadPlugin(dir?: string, configDir = 'custom-config') {
+  const folders = new Set(['']);
+  const adapter = {
+    exists: vi.fn(async (path: string) => folders.has(path)),
+    mkdir: vi.fn(async (path: string) => {
+      if (!folders.has(parentPath(path)) || folders.has(path)) throw new Error('Cannot create ' + path);
+      folders.add(path);
+    }),
+    writeBinary: vi.fn(async (path: string, _bytes: ArrayBuffer) => {
+      if (!folders.has(parentPath(path))) throw new Error('Missing directory for ' + path);
+    }),
+    remove: vi.fn(),
+  };
+  const app = { vault: { configDir, adapter, on: vi.fn() },
     workspace: { onLayoutReady: (callback: () => void) => callback() } };
   const plugin = new S3SyncPlugin(app as unknown as App, { id: 'self', dir } as PluginManifest);
   await plugin.onload();
@@ -119,14 +234,50 @@ async function loadPlugin(dir?: string) {
 }
 
 describe('Obsidian plugin lifecycle', () => {
-  it.each([['install/plugins/custom', 'install/plugins/custom'], [undefined, '.obsidian/plugins/self'],
-    ['', '.obsidian/plugins/self']] as const)(
-    'uses the manifest directory or plugin ID fallback (%s)', async (dir, expected) => {
-      const { plugin, adapter } = await loadPlugin(dir);
+  it.each([
+    ['install/plugins/custom', 'custom-config', 'install/plugins/custom'],
+    [undefined, 'custom-config', 'custom-config/plugins/self'],
+    ['', 'custom-config', 'custom-config/plugins/self'],
+    [undefined, '', '.obsidian/plugins/self'],
+  ] as const)(
+    'creates the settings directory for manifest dir %s and vault config dir %s', async (dir, configDir, expected) => {
+      const { plugin, adapter } = await loadPlugin(dir, configDir);
+      expect(adapter.mkdir).toHaveBeenCalledWith(expected);
+      expect(adapter.writeBinary).toHaveBeenCalledWith(expected + '/data.json.tmp', expect.any(ArrayBuffer));
       expect(adapter.writeBinary).toHaveBeenCalledWith(expected + '/data.json', expect.any(ArrayBuffer));
+      adapter.mkdir.mockClear();
+      await plugin.updateSettings({ concurrency: 3 });
+      expect(adapter.mkdir).not.toHaveBeenCalled();
       await plugin.syncNow();
       expect(engine).toHaveBeenCalledWith(expect.objectContaining({ pluginDir: expected }));
     });
+
+  it.each([
+    ['endpoint', '服务地址'], ['region', '区域'], ['bucket', '存储桶名称'],
+    ['accessKeyId', '访问密钥 ID'], ['secretAccessKey', '秘密访问密钥'],
+  ] as const)('names a missing %s before sending a connection test', async (key, label) => {
+    const { plugin } = await loadPlugin();
+    await plugin.updateSettings({ [key]: '  ' });
+    await expect(plugin.testConnection()).rejects.toThrow('请先填写' + label);
+    expect(requestUrl).not.toHaveBeenCalled();
+  });
+
+  it('sends the endpoint and bucket from the settings form through the native requester', async () => {
+    const { plugin } = await loadPlugin();
+    await plugin.updateSettings({ forcePathStyle: true, encryptionKey: '' });
+    new SettingsTab(plugin.app, plugin).display();
+    row('服务地址 · Endpoint').controls[0].inputEl.value = 'https://storage.example/proxy';
+    row('存储桶 · Bucket').controls[0].inputEl.value = 'typed-bucket';
+    const report = vi.spyOn(plugin, 'report');
+    requestUrl.mockResolvedValueOnce({ status: 200 });
+    click('测试 S3 连接');
+    await report.mock.calls[0][0];
+    expect(requestUrl).toHaveBeenCalledExactlyOnceWith({
+      method: 'HEAD', url: 'https://storage.example/proxy/typed-bucket', throw: false,
+      headers: expect.objectContaining({ authorization: expect.stringContaining('SignedHeaders=host;') }),
+    });
+    expect(notices).toContain('S3 连接成功');
+  });
 
   it('registers the timer, sets the abort signal and clears the key cache on unload', async () => {
     const { plugin } = await loadPlugin();

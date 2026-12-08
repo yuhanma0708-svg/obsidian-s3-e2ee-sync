@@ -18,10 +18,18 @@ describe("S3 Signature Version 4", () => {
   it("matches AWS GetObject's byte-range signature", async () => {
     const url = buildS3Url(aws, "test.txt");
     const signed = await new S3Signer(aws).sign("GET", url, { Range: "bytes=0-9" }, undefined, time);
+    expect(Object.getPrototypeOf(signed)).toBe(Object.prototype);
     expect(signed.authorization).toBe("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/" +
       "20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, " +
       "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41");
   });
+
+  it.each(["__proto__", "constructor", "PrOtOtYpE", "invalid name"])(
+    "rejects the extra request header %s", async name => {
+      const signer = new S3Signer(aws);
+      await expect(signer.sign("HEAD", buildS3Url(aws), { [name]: "value" }))
+        .rejects.toThrow("Invalid extra S3 request header");
+    });
 
   it("matches AWS PutObject's payload and encoded-path signature", async () => {
     const body = text.encode("Welcome to Amazon S3.").buffer;

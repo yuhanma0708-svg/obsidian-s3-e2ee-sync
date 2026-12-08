@@ -6,7 +6,7 @@ import { SyncEngine } from './sync/engine';
 import { encodeSyncKey } from './sync/syncKey';
 import type { PluginSettings, SyncResult } from './types';
 import { createIgnoreMatcher } from './utils/ignore';
-import { normalizeVaultPath } from './utils/path';
+import { ensureDir, normalizeVaultPath, parentPath } from './utils/path';
 
 function skippedSummary(result: SyncResult): string {
   const describe = (paths: string[], reason: string) => {
@@ -75,8 +75,12 @@ export default class S3SyncPlugin extends Plugin {
     clearCryptoKeyCache();
   }
 
+  private get configDir(): string {
+    return this.app.vault.configDir || '.obsidian';
+  }
+
   private get pluginDir(): string {
-    return normalizeVaultPath(this.manifest.dir || '.obsidian/plugins/' + this.manifest.id);
+    return normalizeVaultPath(this.manifest.dir || this.configDir + '/plugins/' + this.manifest.id);
   }
 
   private get dataPath(): string {
@@ -120,6 +124,7 @@ export default class S3SyncPlugin extends Plugin {
     const path = this.dataPath;
     const adapter = this.app.vault.adapter;
     const save = this.saves.catch(() => {}).then(async () => {
+      await ensureDir(adapter, parentPath(path));
       await adapter.writeBinary(path + '.tmp', bytes);
       await adapter.writeBinary(path, bytes);
       this.savedSettings = updated;
@@ -143,7 +148,7 @@ export default class S3SyncPlugin extends Plugin {
   }
 
   private setIgnoreMatcher(): void {
-    this.ignored = createIgnoreMatcher(this.manifest.id, this.settings.customIgnorePaths, this.app.vault.configDir, this.pluginDir);
+    this.ignored = createIgnoreMatcher(this.manifest.id, this.settings.customIgnorePaths, this.configDir, this.pluginDir);
   }
 
   private configured(): boolean {
@@ -182,7 +187,16 @@ export default class S3SyncPlugin extends Plugin {
   }
 
   async testConnection(): Promise<void> {
-    await this.client(this.settings).testConnection();
+    const s = this.settings;
+    const missing = [
+      [s.endpoint, '服务地址（Endpoint）'],
+      [s.region, '区域（Region）'],
+      [s.bucket, '存储桶名称（Bucket）'],
+      [s.accessKeyId, '访问密钥 ID（Access Key ID）'],
+      [s.secretAccessKey, '秘密访问密钥（Secret Access Key）'],
+    ].filter(([value]) => !value.trim()).map(([, label]) => label);
+    if (missing.length) throw new Error('请先填写' + missing.join('、'));
+    await this.client(s).testConnection();
     new Notice('S3 连接成功');
   }
 
@@ -209,7 +223,7 @@ export default class S3SyncPlugin extends Plugin {
     const cleanup = kind === 'cleanup';
     if (cleanup && settings.syncMode === 'pull-only') throw new Error('仅拉取模式下无法清理远端历史对象。');
     const engine = new SyncEngine({ settings, adapter: this.app.vault.adapter, client: this.client(settings),
-      configDir: this.app.vault.configDir, pluginDir: this.pluginDir, selfPluginId: this.manifest.id, isMobile: Platform.isMobile,
+      configDir: this.configDir, pluginDir: this.pluginDir, selfPluginId: this.manifest.id, isMobile: Platform.isMobile,
       isAborted: () => this.unloaded, gcGraceMs: cleanup ? 0 : undefined });
     this.ribbon.addClass('is-syncing');
     this.status?.setText(cleanup ? 'S3 · 正在清理历史对象' : 'S3 · 正在同步');

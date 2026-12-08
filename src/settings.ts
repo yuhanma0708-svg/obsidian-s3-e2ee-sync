@@ -1,4 +1,4 @@
-import { App, Modal, Notice, PluginSettingTab, Setting, type TextComponent } from 'obsidian';
+import { App, Modal, Notice, PluginSettingTab, Setting, type ButtonComponent, type TextComponent } from 'obsidian';
 import qrcode from 'qrcode-generator';
 import { deriveKey, fromBase64, generateKey, MIN_PASSPHRASE_LENGTH, sha256Hex, toBase64 } from './crypto/aes';
 import type S3SyncPlugin from './main';
@@ -16,10 +16,13 @@ export function defaultSettings(mobile: boolean): PluginSettings {
   };
 }
 
+function parseEndpoint(endpoint: string): URL | undefined {
+  try { return new URL(endpoint); } catch { return; }
+}
+
 function usesPublicHttp(endpoint: string): boolean {
-  let url: URL;
-  try { url = new URL(endpoint); } catch { return false; }
-  if (url.protocol !== 'http:') return false;
+  const url = parseEndpoint(endpoint);
+  if (url?.protocol !== 'http:') return false;
   const host = url.hostname.replace(/\.$/, '');
   if (host === 'localhost' || host.endsWith('.localhost')) return false;
   if (/^\[(?:::1\]|f[cd][a-f\d]{2}:|fe[89ab][a-f\d]:)/.test(host)) return false;
@@ -107,14 +110,48 @@ class ReplaceKeyModal extends Modal {
   onClose(): void { this.contentEl.empty(); this.finish(this.confirmed); }
 }
 
+type S3TextKey = 'endpoint' | 'region' | 'bucket' | 'accessKeyId' | 'secretAccessKey';
+
 export class SettingsTab extends PluginSettingTab {
+  private readonly s3Inputs = new Map<S3TextKey, HTMLInputElement>();
+  private inputSave?: Promise<void>;
+  private readonly busyActions = new Map<string, Set<ButtonComponent>>();
+
   constructor(app: App, private readonly sync: S3SyncPlugin) { super(app, sync); }
 
-  private action(setting: Setting, label: string, run: () => Promise<void>): void {
-    setting.addButton(b => b.setButtonText(label).onClick(() => {
-      b.setDisabled(true);
-      this.sync.report(Promise.resolve().then(run).finally(() => b.setDisabled(false)));
-    }));
+  private action(setting: Setting, label: string, run: () => Promise<void>, busyLabel = label): void {
+    setting.addButton(b => {
+      const showBusy = (buttons: Set<ButtonComponent>) => {
+        buttons.add(b);
+        b.setDisabled(true).setButtonText(busyLabel);
+      };
+      b.setButtonText(label).onClick(() => {
+        if (this.busyActions.has(label)) return;
+        const buttons = new Set<ButtonComponent>();
+        this.busyActions.set(label, buttons);
+        showBusy(buttons);
+        this.sync.report(new Promise<void>(resolve => setTimeout(resolve, 0)).then(run).finally(() => {
+          this.busyActions.delete(label);
+          for (const button of buttons) button.setButtonText(label).setDisabled(false);
+        }));
+      });
+      // display() can replace controls while an import or connection test is running.
+      const running = this.busyActions.get(label);
+      if (running) showBusy(running);
+    });
+  }
+
+  private async flushInputs(): Promise<void> {
+    const patch: Partial<Pick<PluginSettings, S3TextKey>> = {};
+    for (const [key, input] of this.s3Inputs) {
+      const value = key === 'secretAccessKey' ? input.value : input.value.trim();
+      if (value !== this.sync.settings[key]) patch[key] = value;
+    }
+    // updateSettings changes the in-memory values before its disk write finishes.
+    if (!Object.keys(patch).length) return this.inputSave;
+    const save = this.inputSave = this.sync.updateSettings(patch);
+    try { await save; }
+    finally { if (this.inputSave === save) this.inputSave = undefined; }
   }
 
   private persist(patch: Partial<PluginSettings>): void { this.sync.report(this.sync.updateSettings(patch)); }
@@ -129,11 +166,12 @@ export class SettingsTab extends PluginSettingTab {
     };
     const heading = (name: string) => new Setting(panel).setName(name).setHeading();
     heading('S3 连接');
-    const s3Text = (name: string, key: 'endpoint' | 'region' | 'bucket' | 'accessKeyId' | 'secretAccessKey', hint?: string) => {
+    const s3Text = (name: string, key: S3TextKey, hint?: string) => {
       let field: TextComponent;
       const setting = row(name, hint);
       setting.addText(text => {
         field = text.setValue(s[key]);
+        this.s3Inputs.set(key, text.inputEl);
         text.inputEl.spellcheck = false;
         text.inputEl.autocomplete = 'off';
         text.inputEl.setAttribute('aria-label', name);
@@ -144,9 +182,7 @@ export class SettingsTab extends PluginSettingTab {
           describeEndpoint();
           text.inputEl.addEventListener('input', describeEndpoint);
         }
-        text.inputEl.addEventListener('change', () => this.persist({
-          [key]: key === 'secretAccessKey' ? text.getValue() : text.getValue().trim(),
-        }));
+        text.inputEl.addEventListener('change', () => this.sync.report(this.flushInputs()));
       });
       if (key === 'secretAccessKey') setting.addExtraButton(b => b.setIcon('eye').setTooltip('显示密钥').onClick(() => {
         const reveal = field.inputEl.type === 'password';
@@ -161,7 +197,10 @@ export class SettingsTab extends PluginSettingTab {
     s3Text('秘密访问密钥 · Secret Access Key', 'secretAccessKey');
     row('路径式寻址 · Force Path Style', '将 Bucket 放在 URL 路径中，适用于 MinIO 等服务。')
       .addToggle(t => t.setValue(s.forcePathStyle).onChange(v => this.persist({ forcePathStyle: v })));
-    this.action(row('连接检测'), '测试 S3 连接', () => this.sync.testConnection());
+    this.action(row('连接检测'), '测试 S3 连接', async () => {
+      await this.flushInputs();
+      await this.sync.testConnection();
+    }, '测试中…');
 
     heading('端到端加密 · E2EE');
     const fingerprint = row('加密密钥指纹', s.encryptionKey ? '正在计算…' : '尚未设置密钥');
@@ -178,18 +217,27 @@ export class SettingsTab extends PluginSettingTab {
       t.setPlaceholder('输入长口令');
     });
     this.action(passRow, '派生密钥', async () => {
+      await this.flushInputs();
       const pass = passphrase.value;
       if (Array.from(pass).length < MIN_PASSPHRASE_LENGTH) throw new Error(`口令至少需要 ${MIN_PASSPHRASE_LENGTH} 个字符`);
       const { endpoint, bucket } = this.sync.settings;
-      if (!bucket.trim()) throw new Error('请先填写 Bucket');
-      const salt = new TextEncoder().encode('s3-e2ee-sync/pbkdf2/v1\0' + new URL(endpoint).href.replace(/\/+$/, '') + '\0' + bucket);
+      const url = /^https?:\/\//i.test(endpoint) ? parseEndpoint(endpoint) : undefined;
+      if (!url || url.username || url.password || url.search || url.hash) {
+        throw new Error('请输入有效的 S3 服务地址（需以 http:// 或 https:// 开头）');
+      }
+      if (!bucket.trim()) throw new Error('请先填写存储桶名称（Bucket）');
+      if (!globalThis.crypto?.subtle) throw new Error('当前环境不支持 Web Crypto，无法派生加密密钥。');
+      const salt = new TextEncoder().encode('s3-e2ee-sync/pbkdf2/v1\0' + url.href.replace(/\/+$/, '') + '\0' + bucket);
       await this.replaceKey(toBase64(await deriveKey(pass, salt)));
       passphrase.value = '';
-    });
-    this.action(row('随机加密密钥'), '生成随机 256 位密钥', () => this.replaceKey(toBase64(generateKey())));
+    }, '派生中…');
+    this.action(row('随机加密密钥'), '生成随机 256 位密钥', () => this.replaceKey(toBase64(generateKey())), '生成中…');
 
     heading('设备配对 · Sync Key');
-    this.action(row('导出配置和密钥', '在新设备上导入文本或通过二维码传递密钥。'), '生成同步密钥', () => this.sync.exportKey());
+    this.action(row('导出配置和密钥', '在新设备上导入文本或通过二维码传递密钥。'), '生成同步密钥', async () => {
+      await this.flushInputs();
+      await this.sync.exportKey();
+    }, '生成中…');
     let imported: HTMLInputElement;
     const importRow = row('导入同步密钥', '保存后测试连接并立即全量扫描。同步方向沿用本机设置。')
       .addText(t => {
@@ -206,7 +254,7 @@ export class SettingsTab extends PluginSettingTab {
       this.display();
       await this.sync.testConnection();
       await this.sync.syncNow(true);
-    });
+    }, '导入中…');
 
     heading('同步行为');
     row('同步方向', '仅拉取模式只从远端读取，适合移动设备。').addDropdown(d => d

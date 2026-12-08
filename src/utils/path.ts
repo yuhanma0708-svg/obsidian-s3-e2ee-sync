@@ -1,3 +1,5 @@
+import type { VaultAdapter } from "../types";
+
 /** Indexed paths must identify one vault-relative file without resolving aliases or traversal. */
 export function isCanonicalVaultPath(path: string): boolean {
   return !path.includes("\\") && !path.includes("\0") && !/^[a-z]:/i.test(path) &&
@@ -24,6 +26,13 @@ export function normalizeVaultPath(value: string): string {
 export function parentPath(path: string): string {
   const index = path.lastIndexOf("/");
   return index < 0 ? "" : path.slice(0, index);
+}
+
+export async function ensureDir(adapter: VaultAdapter, dir: string): Promise<void> {
+  if (!dir || await adapter.exists(dir)) return;
+  await ensureDir(adapter, parentPath(dir));
+  try { await adapter.mkdir(dir); }
+  catch (error) { if ((await adapter.stat(dir))?.type !== "folder") throw error; }
 }
 
 export function conflictPath(path: string, date = new Date()): string {

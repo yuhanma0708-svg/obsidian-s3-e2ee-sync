@@ -49,6 +49,7 @@ export class PluginSettingTab {
 class Control {
   inputEl = new Element();
   label = '';
+  disabled = false;
   click?: () => void;
   setValue(value: string) { this.inputEl.value = value; return this; }
   getValue() { return this.inputEl.value; }
@@ -57,7 +58,7 @@ class Control {
   setTooltip() { return this; }
   setIcon() { return this; }
   setWarning() { return this; }
-  setDisabled() { return this; }
+  setDisabled(disabled: boolean) { this.disabled = disabled; return this; }
   addOption() { return this; }
   onChange() { return this; }
   onClick(callback: () => void) { this.click = callback; return this; }

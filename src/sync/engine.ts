@@ -3,7 +3,7 @@ import type { S3Client } from "../s3/client";
 import type { FileEntry, LocalSyncState, Manifest, PluginSettings, SyncResult, VaultAdapter } from "../types";
 import { mapLimit } from "../utils/concurrency";
 import { createIgnoreMatcher } from "../utils/ignore";
-import { conflictPath, hasNonPortableName, isCanonicalVaultPath, normalizeVaultPath, parentPath } from "../utils/path";
+import { conflictPath, ensureDir, hasNonPortableName, isCanonicalVaultPath, normalizeVaultPath, parentPath } from "../utils/path";
 import { scanVault } from "./scanner";
 
 type Store = Pick<S3Client, "headObject" | "getObject" | "putObject" | "deleteObject">;
@@ -302,16 +302,9 @@ export class SyncEngine {
     return staged;
   }
 
-  private async ensureDir(dir: string): Promise<void> {
-    if (!dir || await this.adapter.exists(dir)) return;
-    await this.ensureDir(parentPath(dir));
-    try { await this.adapter.mkdir(dir); }
-    catch (error) { if ((await this.adapter.stat(dir))?.type !== "folder") throw error; }
-  }
-
   private async saveCache(state: Cache): Promise<void> {
     const bytes = encoder.encode(JSON.stringify(state)).buffer;
-    await this.ensureDir(this.cacheDir);
+    await ensureDir(this.adapter, this.cacheDir);
     await this.adapter.writeBinary(this.tempPath, bytes);
     await this.adapter.writeBinary(this.cachePath, bytes);
   }
@@ -473,7 +466,7 @@ export class SyncEngine {
       });
       if (destinations.size) {
         for (const dest of destinations.values()) staged.add(dest);
-        await this.ensureDir(this.cacheDir);
+        await ensureDir(this.adapter, this.cacheDir);
         const journal = encoder.encode([...staged].join("\n")).buffer;
         await this.adapter.writeBinary(journalPath + ".tmp", journal);
         await this.adapter.writeBinary(journalPath, journal);
@@ -522,7 +515,7 @@ export class SyncEngine {
       const incoming = job.action === "pull"
         ? (prefetched.get(path) ?? await this.readRevision(key, path, target)) : undefined;
       this.checkAbort();
-      if (incoming) await this.ensureDir(parentPath(path));
+      if (incoming) await ensureDir(this.adapter, parentPath(path));
       let existing: Uint8Array<ArrayBuffer> | undefined;
       if (local[path]) existing = await this.checkedLocal(path, local[path]);
       else if (await this.adapter.exists(path)) {

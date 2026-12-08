@@ -2,6 +2,9 @@ import type { S3Config } from "../types";
 import { hmacSha256, sha256Hex, toHex } from "../crypto/aes";
 
 const utf8 = new TextEncoder();
+const reservedHeaderNames = new Set([
+  "__proto__", "constructor", "prototype", "authorization", "host", "x-amz-date", "x-amz-content-sha256",
+]);
 export type Query = ReadonlyArray<readonly [string, string]>;
 
 export function rfc3986(value: string): string {
@@ -89,11 +92,10 @@ export class S3Signer {
     const timestamp = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
     const day = timestamp.slice(0, 8);
     const hash = await sha256Hex(new Uint8Array(body ?? new ArrayBuffer(0)));
-    const headers: Record<string, string> = Object.create(null);
+    const headers: Record<string, string> = {};
     for (const [rawName, rawValue] of Object.entries(extraHeaders)) {
       const name = rawName.toLowerCase();
-      if (!/^[a-z0-9-]+$/.test(name) || /[\r\n]/.test(rawValue) ||
-          ["authorization", "host", "x-amz-date", "x-amz-content-sha256"].includes(name)) {
+      if (!/^[a-z0-9-]+$/.test(name) || /[\r\n]/.test(rawValue) || reservedHeaderNames.has(name)) {
         throw new Error("Invalid extra S3 request header");
       }
       headers[name] = rawValue.trim().replace(/[ \t]+/g, " ");
